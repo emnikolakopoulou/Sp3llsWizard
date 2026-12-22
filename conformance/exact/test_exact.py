@@ -13,10 +13,10 @@ from pathlib import Path
 
 import pytest
 
-from . import branch_and_bound, brute_force, incremental, state_merging
+from . import branch_and_bound, brute_force, incremental, silent, state_merging
 from .declare import (
     AltPrecedence, AtMost1, End, UnknownLabelError, build_constraints,
-    declare_cost, read_pnml,
+    declare_cost, keep_best, read_pnml,
 )
 
 
@@ -149,3 +149,117 @@ def test_read_pnml_splits_visible_and_silent_transitions():
     transitions_map, silent_ids = read_pnml(FIG1 / "FIG1.pnml")
     assert transitions_map == {"A": ["t1"], "B": ["t5", "t2", "t3"], "D": ["t6"]}
     assert silent_ids == []
+
+
+# --- Silent transitions -------------------------------------------------------
+#
+# Tiny nets written as Sp3llsWizard translates them (one constraint per place):
+# start place -> Atmost1(postset), end place -> End(preset),
+# other place -> AlternatePrecedence(preset, postset).
+
+SEQUENCE_MAP = {"A": ["tA"], "B": ["tB"]}
+MIXED_MAP = {"S": ["tS"], "A": ["t1", "t2"], "E": ["tE"]}
+
+
+def sequence_constraints():
+    # start -> tA -> p1 -> tau -> p2 -> tB -> end
+    return [AtMost1(["tA"]), AltPrecedence(["tA"], ["tau"]),
+            AltPrecedence(["tau"], ["tB"]), End(["tB"])]
+
+
+def loop_constraints():
+    # start -> tA -> p1 -> tau1 -> p2 -> tB -> end, and a silent loop p2 -> tau2 -> p1
+    return [AtMost1(["tA"]), AltPrecedence(["tA", "tau2"], ["tau1"]),
+            AltPrecedence(["tau1"], ["tau2", "tB"]), End(["tB"])]
+
+
+def mixed_constraints():
+    # start -> tS -> p1; p1 -> t1 (A) -> p2; p1 -> tau -> p3 -> t2 (A) -> p2; p2 -> tE -> end
+    return [AtMost1(["tS"]), AltPrecedence(["tS"], ["t1", "tau"]),
+            AltPrecedence(["tau"], ["t2"]), AltPrecedence(["t1", "t2"], ["tE"]), End(["tE"])]
+
+
+TINY_NETS = [
+    ("sequence", SEQUENCE_MAP, ["tau"], sequence_constraints, "AB"),
+    ("loop", SEQUENCE_MAP, ["tau1", "tau2"], loop_constraints, "AB"),
+    ("mixed", MIXED_MAP, ["tau"], mixed_constraints, "SAE"),
+]
+
+
+def silent_brute_force(trace_labels, transitions_map, silent_ids, constraints, m):
+    """Reference: every ID choice with every silent sequence of length 0..m in
+    every gap, each replayed separately. Exact for that m, but very slow."""
+    fillers = [f for length in range(m + 1) for f in product(silent_ids, repeat=length)]
+    results = []
+    for ids in brute_force.generate_realizations(trace_labels, transitions_map):
+        for gaps in product(fillers, repeat=len(trace_labels) + 1):
+            realization = list(gaps[0])
+            for transition_id, gap in zip(ids, gaps[1:]):
+                realization += [transition_id, *gap]
+            cost, details = declare_cost(realization, constraints)
+            results.append((cost, tuple(realization), details))
+    return keep_best(results)
+
+
+def revisits_state_in_a_gap(realization, silent_ids, constraints):
+    """True if the silent steps of some gap visit a constraint state twice."""
+    table = silent.StateTable(constraints)
+    key = table.start_key
+    seen = {key}
+    for transition_id in realization:
+        key, _ = table.step(key, transition_id)
+        if transition_id in silent_ids:
+            if key in seen:
+                return True
+            seen.add(key)
+        else:
+            seen = {key}
+    return False
+
+
+@pytest.mark.parametrize("name, transitions_map, silent_ids, make_constraints, alphabet",
+                         TINY_NETS, ids=[net[0] for net in TINY_NETS])
+def test_silent_matches_brute_force_without_detours(name, transitions_map, silent_ids, make_constraints, alphabet):
+    # m = 3 contains every silent path of these nets that does not repeat a state.
+    for length in range(3):
+        for labels in product(alphabet, repeat=length):
+            cost, realizations, details = silent_brute_force(
+                list(labels), transitions_map, silent_ids, make_constraints(), 3)
+            keep = [i for i, r in enumerate(realizations)
+                    if not revisits_state_in_a_gap(r, silent_ids, make_constraints())]
+            expected = (cost, [realizations[i] for i in keep], [details[i] for i in keep])
+
+            actual = silent.align_trace(list(labels), transitions_map, silent_ids, make_constraints())
+            assert actual == expected, (name, labels)
+
+
+def test_a_hidden_silent_step_is_found():
+    assert brute_force.align_trace(["A", "B"], SEQUENCE_MAP, sequence_constraints())[0] == 1
+    assert silent.align_trace(["A", "B"], SEQUENCE_MAP, ["tau"], sequence_constraints()) == (
+        0, [("tA", "tau", "tB")], [[]])
+
+
+def test_a_silent_loop_gives_finitely_many_answers():
+    # Going round the loop (tau1 tau2 tau1) costs nothing but revisits a state.
+    cost, realizations, _ = silent.align_trace(["A", "B"], SEQUENCE_MAP, ["tau1", "tau2"], loop_constraints())
+    assert (cost, realizations) == (0, [("tA", "tau1", "tB")])
+
+
+def test_silent_steps_can_create_extra_ties():
+    # Without silent steps only t1 fits; with them, tau followed by t2 fits too.
+    cost, realizations, _ = silent.align_trace(["S", "A", "E"], MIXED_MAP, ["tau"], mixed_constraints())
+    assert (cost, realizations) == (0, [("tS", "t1", "tE"), ("tS", "tau", "t2", "tE")])
+
+
+def test_without_silent_ids_it_equals_brute_force():
+    for length in range(5):
+        for labels in product("ABDE", repeat=length):
+            assert silent.align_trace(list(labels), CONTROLLED_MAP, [], controlled_constraints()) == \
+                brute_force.align_trace(list(labels), CONTROLLED_MAP, controlled_constraints())
+
+
+def test_silent_input_checks():
+    with pytest.raises(UnknownLabelError):
+        silent.align_trace(["A", "X"], SEQUENCE_MAP, ["tau"], sequence_constraints())
+    with pytest.raises(ValueError, match="tA"):
+        silent.align_trace(["A"], SEQUENCE_MAP, ["tA"], sequence_constraints())

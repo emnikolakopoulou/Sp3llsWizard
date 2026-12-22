@@ -1,4 +1,4 @@
-# Exact conformance checking with repeated labels
+# Exact conformance checking with repeated labels and silent transitions
 
 A log shows **labels** (`A`), but Sp3llsWizard writes its Declare constraints over **transition
 IDs** (`t1`, `t2`). When two transitions share a label, each event can mean either of them, so a
@@ -11,11 +11,20 @@ labels:  B   A   E          A -> {t1, t2}
          tB  t2  tE         cost 1
 ```
 
+A log also never shows **silent transitions** (τ), although the net needs them. `silent.py`
+guesses where they happened:
+
+```text
+net: tA -> tau -> tB       log: A B
+     tA  tB                cost 1   (tB needs tau first)
+     tA  tau  tB           cost 0   <- returned
+```
+
 Cost = number of violated constraint instances (`End`, `Atmost1`, `AlternatePrecedence`).
 
 ## Methods
 
-All methods return the same result as `brute_force.py`: the minimum cost, every optimal
+The four methods for repeated labels return the same result as `brute_force.py`: the minimum cost, every optimal
 interpretation (in brute-force order) and their violation messages.
 
 | File | Idea | Work for k ambiguous events |
@@ -24,6 +33,17 @@ interpretation (in brute-force order) and their violation messages.
 | `incremental.py` | read the trace once, split a world only at a repeated label | 2^k worlds, shared beginnings |
 | `branch_and_bound.py` | stop a world once it is already worse than the best answer | often far fewer worlds |
 | `state_merging.py` | merge worlds that reach the same constraint state | grows with the number of states, not 2^k |
+
+For silent transitions:
+
+| File | Idea |
+|---|---|
+| `silent.py` | state merging, plus a shortest-path search over states inside each gap between two events: any number of silent steps, at no cost |
+
+`silent.py` returns the exact minimum cost and every optimal interpretation in which the silent
+steps between two events never visit the same constraint state twice. Such a detour can only
+add cost, and a silent loop would otherwise give infinitely many tied answers. The tests compare
+it with a brute force that tries every silent sequence up to a fixed length.
 
 `declare.py` holds what they share: the three templates, the cost of one interpretation, and
 the input checks.
@@ -53,6 +73,13 @@ cost, interpretations, messages = state_merging.align_trace(["A", "B", "B", "D"]
 - `strict_ids=True` refuses constraints written with labels, because a repeated label would
   merge the transitions that must be kept apart.
 - A label that is not in the model raises `UnknownLabelError`.
+
+With silent transitions, pass the silent IDs from the same PNML:
+
+```python
+from conformance.exact import silent
+cost, interpretations, messages = silent.align_trace(trace, transitions_map, silent_ids, constraints)
+```
 
 ## Tests
 
